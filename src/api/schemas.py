@@ -1,24 +1,36 @@
+from datetime import datetime
 from decimal import Decimal
-from pydantic import BaseModel, ConfigDict, EmailStr
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
-# --- Базовые схемы для моделей SQLAlchemy ---
-# Эта конфигурация говорит Pydantic, что нужно читать данные
-# не только из dict, но и из атрибутов объектов (наших моделей SQLAlchemy)
 class OrmBase(BaseModel):
+    """Base for schemas built from SQLAlchemy objects."""
+
     model_config = ConfigDict(from_attributes=True)
 
 
-# --- Схемы для сущности Account ---
+# --- Accounts ---
 class AccountPublic(OrmBase):
     id: int
     balance: Decimal
 
 
-# --- Схемы для сущности User ---
+# --- Users ---
 class UserCreate(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(min_length=1, max_length=72)
+    full_name: str | None = None
+
+
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=1, max_length=72)
+
+
+class UserUpdate(BaseModel):
+    email: EmailStr | None = None
+    password: str | None = Field(default=None, max_length=72)
     full_name: str | None = None
 
 
@@ -28,30 +40,20 @@ class UserPublic(OrmBase):
     full_name: str | None
 
 
-# Эта схема будет использоваться для вывода списка пользователей с их счетами
 class UserWithAccounts(UserPublic):
-    accounts: list[AccountPublic] = []
+    accounts: list[AccountPublic] = Field(default_factory=list)
 
 
-class UserUpdate(BaseModel):
-    email: EmailStr | None = None
-    password: str | None = None
-    full_name: str | None = None
-
-
-# --- Схемы для сущности Payment ---
+# --- Payments ---
 class PaymentPublic(OrmBase):
     id: int
     transaction_id: str
     amount: Decimal
     account_id: int
+    created_at: datetime
 
 
-# --- Схемы для аутентификации ---
+# --- Auth ---
 class Token(BaseModel):
     access_token: str
-    token_type: str
-
-
-class TokenData(BaseModel):
-    email: str | None = None
+    token_type: str = "bearer"

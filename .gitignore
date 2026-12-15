@@ -1,16 +1,30 @@
-# Virtual Environment
+# Virtual environments
 .venv/
 venv/
 env/
-__pycache__/
-*.pyc
 
-# IDE-specific
+# Secrets and local configuration
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# IDE
 .vscode/
 .idea/
 
-# OS-specific
+# OS
 .DS_Store
+Thumbs.db
 
 # Logs
 *.log

@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8.3
+ruff>=0.9
+sanic-testing>=24.6

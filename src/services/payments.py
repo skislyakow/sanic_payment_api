@@ -1,69 +1,120 @@
 import hashlib
+import hmac
+import json
 from decimal import Decimal
-from sqlalchemy import select  # <--- ДОБАВЛЕНО
-from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Any
 
-# from sqlalchemy.orm import selectinload <--- УДАЛЕНО
+from pydantic import BaseModel, Field
+from sqlalchemy import select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import settings
 from src.models.tables import Account, Payment, User
-from src.services.repository import SQLAlchemyRepository
+
+
+class PaymentWebhook(BaseModel):
+    """Validated payload of an incoming webhook (signature excluded)."""
+
+    transaction_id: str = Field(min_length=1, max_length=255)
+    user_id: int = Field(gt=0)
+    account_id: int = Field(gt=0)
+    amount: Decimal = Field(gt=0, le=Decimal("99999999.99"))
+
+
+class PaymentError(Exception):
+    """Raised when a webhook cannot be accepted."""
 
 
 class PaymentService:
     def __init__(self, session: AsyncSession):
         self.session = session
-        self.payment_repo = SQLAlchemyRepository(model=Payment, session=session)
-        self.account_repo = SQLAlchemyRepository(model=Account, session=session)
 
-    def verify_signature(self, data: dict) -> bool:
-        """Проверяет подпись вебхука."""
-        signature = data.pop("signature")
-        sorted_keys = sorted(data.keys())
-        message = "".join(str(data[key]) for key in sorted_keys)
-        message += settings.SECRET_KEY
-        expected_signature = hashlib.sha256(message.encode()).hexdigest()
-        return signature == expected_signature
+    def verify_signature(self, payload: dict[str, Any]) -> bool:
+        """Verify the HMAC-SHA256 signature over the canonical JSON body."""
+        signature = payload.get("signature")
+        if not isinstance(signature, str):
+            return False
 
-    async def process_webhook(self, data: dict) -> None:
-        """Обрабатывает входящий платеж."""
-        # 1. Проверяем, была ли уже такая транзакция
-        existing_payment = await self.payment_repo.get_one_or_none(
-            transaction_id=data["transaction_id"]
+        message = json.dumps(
+            {k: v for k, v in payload.items() if k != "signature"},
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+        expected = hmac.new(
+            settings.SECRET_KEY.encode("utf-8"), message, hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(signature, expected)
+
+    async def process_webhook(self, data: PaymentWebhook) -> None:
+        """Credit an account exactly once for the given transaction."""
+        user = await self.session.get(User, data.user_id)
+        if user is None:
+            raise PaymentError("Unknown user_id")
+
+        account = await self.session.scalar(
+            select(Account).where(
+                Account.id == data.account_id, Account.user_id == data.user_id
+            )
         )
-        if existing_payment:
-            return
-
-        # 2. Находим пользователя и его счет
-        # Используем JOIN, чтобы убедиться, что счет принадлежит пользователю
-        query = (
-            select(Account)
-            .join(User)
-            .where(User.id == data["user_id"], Account.id == data["account_id"])
-        )
-        result = await self.session.execute(query)
-        account = result.scalar_one_or_none()
-
-        # 3. Если счета нет - создаем его
-        # ВАЖНО: Как мы обсуждали, эта логика может быть спорной.
-        # Оставляем ее, т.к. она соответствует ТЗ.
-        if not account:
-            # Создаем счет для пользователя, но без коммита.
-            # Коммит будет один общий в конце.
-            account = await self.account_repo.create(
-                user_id=data["user_id"],
-                id=data["account_id"],  # Попробуем создать с нужным ID
+        created_account = False
+        if account is None:
+            if await self.session.scalar(
+                select(Account.id).where(Account.id == data.account_id)
+            ):
+                raise PaymentError("Account does not belong to this user")
+            account = Account(
+                id=data.account_id,
+                user_id=data.user_id,
                 balance=Decimal("0.00"),
             )
+            self.session.add(account)
+            try:
+                await self.session.flush()
+            except IntegrityError:
+                # Another webhook created the account concurrently.
+                await self.session.rollback()
+                account = await self.session.scalar(
+                    select(Account).where(
+                        Account.id == data.account_id,
+                        Account.user_id == data.user_id,
+                    )
+                )
+                if account is None:
+                    raise
+            else:
+                created_account = True
+                # Explicit ids do not advance the SERIAL sequence.
+                await self.session.execute(
+                    text(
+                        "SELECT setval(pg_get_serial_sequence('accounts', 'id'), "
+                        "GREATEST((SELECT COALESCE(MAX(id), 1) FROM accounts), 1))"
+                    )
+                )
 
-        # 4. Начисляем средства и сохраняем платеж в ОДНОЙ транзакции
-        account.balance += Decimal(data["amount"])
-        self.session.add(account)
-
-        await self.payment_repo.create(
-            transaction_id=data["transaction_id"],
-            amount=Decimal(data["amount"]),
-            account_id=account.id,
+        # Claim the transaction atomically: a second webhook with the same id
+        # gets no row back and is treated as an already processed duplicate.
+        claim = await self.session.execute(
+            pg_insert(Payment)
+            .values(
+                transaction_id=data.transaction_id,
+                amount=data.amount,
+                account_id=account.id,
+            )
+            .on_conflict_do_nothing(index_elements=["transaction_id"])
+            .returning(Payment.id)
         )
+        if claim.scalar_one_or_none() is None:
+            if created_account:
+                await self.session.rollback()
+            return
 
+        # SQL-level increment avoids lost updates from concurrent webhooks.
+        await self.session.execute(
+            update(Account)
+            .where(Account.id == account.id)
+            .values(balance=Account.balance + data.amount)
+        )
         await self.session.commit()

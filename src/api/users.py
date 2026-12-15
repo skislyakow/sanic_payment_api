@@ -1,12 +1,17 @@
-from datetime import timedelta
-from sanic import Blueprint, Request, json
-from sanic.exceptions import Unauthorized, NotFound
-from sqlalchemy.ext.asyncio import AsyncSession  # <--- ДОБАВЛЕНО
+from typing import TypeVar
+
+from pydantic import BaseModel, ValidationError
+from sanic import Blueprint, Request, empty, json
+from sanic.exceptions import InvalidUsage, NotFound, Unauthorized
+from sqlalchemy.exc import IntegrityError
 
 from src.api.dependencies import protected
-from src.api.schemas import (  # <--- ВСЕ СХЕМЫ СОБРАНЫ ВМЕСТЕ
+from src.api.schemas import (
     AccountPublic,
+    PaymentPublic,
+    Token,
     UserCreate,
+    UserLogin,
     UserPublic,
     UserUpdate,
     UserWithAccounts,
@@ -15,116 +20,118 @@ from src.core.security import create_access_token, verify_password
 from src.models.tables import User
 from src.services.users import UserService
 
-# Создаем Blueprint для пользователей
-# url_prefix добавит '/users' ко всем роутам в этом файле
 users_bp = Blueprint("users", url_prefix="/users")
 
+ModelT = TypeVar("ModelT", bound=BaseModel)
 
-# --- Эндпоинт для авторизации ---
+
+def _validated(model: type[ModelT], request: Request) -> ModelT:
+    """Parse and validate the JSON body, returning 400 on invalid input."""
+    try:
+        return model.model_validate(request.json or {})
+    except ValidationError as exc:
+        raise InvalidUsage(f"Invalid payload: {exc.errors()}") from exc
+
+
+def _page(request: Request) -> tuple[int, int]:
+    """Read limit/offset query parameters with safe fallbacks."""
+    try:
+        limit = int(request.args.get("limit", 100))
+    except (TypeError, ValueError):
+        limit = 100
+    try:
+        offset = int(request.args.get("offset", 0))
+    except (TypeError, ValueError):
+        offset = 0
+    return min(max(limit, 1), 1000), max(offset, 0)
+
+
 @users_bp.post("/login")
-async def login_for_access_token(request: Request):  # Убираем session
-    session: AsyncSession = request.ctx.session  # Берем сессию из контекста
+async def login_for_access_token(request: Request):
+    credentials = _validated(UserLogin, request)
 
-    email = request.json.get("email")
-    password = request.json.get("password")
+    user_service = UserService(request.ctx.session)
+    user = await user_service.get_user_by_email(email=credentials.email)
 
-    if not email or not password:
-        raise Unauthorized("Missing email or password")
-
-    user_service = UserService(session)
-    user = await user_service.get_user_by_email(email=email)
-
-    if not user or not verify_password(password, user.hashed_password):
+    if user is None or not verify_password(credentials.password, user.hashed_password):
         raise Unauthorized("Incorrect email or password")
 
-    # Создаем токен
-    access_token_expires = timedelta(minutes=30)
-    access_token = create_access_token(
-        data={"sub": user.email}, expires_delta=access_token_expires
-    )
-    return json({"access_token": access_token, "token_type": "bearer"})
-
-
-# --- Эндпоинты для текущего пользователя ---
+    token = create_access_token({"sub": user.email})
+    return json(Token(access_token=token).model_dump())
 
 
 @users_bp.get("/me")
-@protected()  # <--- ПРИМЕНЯЕМ ДЕКОРАТОР
+@protected()
 async def read_users_me(request: Request):
-    # Берем пользователя прямо из контекста
     current_user: User = request.ctx.user
-
-    response_data = UserPublic.model_validate(current_user)
-    return json(response_data.model_dump())
+    return json(UserPublic.model_validate(current_user).model_dump())
 
 
 @users_bp.get("/me/accounts")
-@protected()  # <--- ПРИМЕНЯЕМ ДЕКОРАТОР
+@protected()
 async def read_my_accounts(request: Request):
     current_user: User = request.ctx.user
-
-    accounts_data = [AccountPublic.model_validate(acc) for acc in current_user.accounts]
-    return json([acc.model_dump() for acc in accounts_data])
+    accounts = await UserService(request.ctx.session).get_accounts(current_user.id)
+    return json([AccountPublic.model_validate(a).model_dump() for a in accounts])
 
 
 @users_bp.get("/me/payments")
-@protected()  # <--- ПРИМЕНЯЕМ ДЕКОРАТОР
+@protected()
 async def read_my_payments(request: Request):
     current_user: User = request.ctx.user
-
-    all_payments = []
-    for account in current_user.accounts:
-        all_payments.extend(account.payments)
-
-    return json([p.id for p in all_payments])
-
-
-# --- Эндпоинты для Админа ---
+    payments = await UserService(request.ctx.session).get_payments(current_user.id)
+    return json([PaymentPublic.model_validate(p).model_dump() for p in payments])
 
 
 @users_bp.get("/")
 @protected(admin_only=True)
 async def get_all_users(request: Request):
-    user_service = UserService(request.ctx.session)
-    users = await user_service.get_all_users()
-    # Конвертируем пользователей и их счета в Pydantic-схемы
-    response_data = [UserWithAccounts.model_validate(u) for u in users]
-    return json([user.model_dump() for user in response_data])
+    limit, offset = _page(request)
+    users = await UserService(request.ctx.session).get_all_users(limit, offset)
+    return json([UserWithAccounts.model_validate(u).model_dump() for u in users])
 
 
 @users_bp.post("/")
 @protected(admin_only=True)
 async def create_new_user(request: Request):
-    user_data = UserCreate.model_validate(request.json)
+    user_data = _validated(UserCreate, request)
     user_service = UserService(request.ctx.session)
-    # Проверим, не занят ли email
-    existing_user = await user_service.get_user_by_email(user_data.email)
-    if existing_user:
-        return json({"error": "Email already registered"}, status=400)
 
-    new_user = await user_service.create_user(**user_data.model_dump())
+    if await user_service.get_user_by_email(user_data.email):
+        raise InvalidUsage("Email already registered", status_code=409)
+
+    try:
+        new_user = await user_service.create_user(**user_data.model_dump())
+    except IntegrityError as exc:
+        raise InvalidUsage("Email already registered", status_code=409) from exc
+
     return json(UserPublic.model_validate(new_user).model_dump(), status=201)
 
 
-@users_bp.patch("/{user_id:int}")
+@users_bp.patch("/<user_id:int>")
 @protected(admin_only=True)
 async def update_existing_user(request: Request, user_id: int):
-    update_data = UserUpdate.model_validate(request.json)
+    update_data = _validated(UserUpdate, request)
     user_service = UserService(request.ctx.session)
-    updated_user = await user_service.update_user(user_id, update_data)
-    if not updated_user:
+
+    try:
+        updated_user = await user_service.update_user(
+            user_id, update_data.model_dump(exclude_unset=True)
+        )
+    except IntegrityError as exc:
+        raise InvalidUsage("Email already registered", status_code=409) from exc
+
+    if updated_user is None:
         raise NotFound(f"User with id {user_id} not found")
     return json(UserPublic.model_validate(updated_user).model_dump())
 
 
-@users_bp.delete("/{user_id:int}")
+@users_bp.delete("/<user_id:int>")
 @protected(admin_only=True)
 async def delete_existing_user(request: Request, user_id: int):
     user_service = UserService(request.ctx.session)
-    # Сначала проверим, существует ли пользователь
-    user_to_delete = await user_service.get_user_by_id(user_id)
-    if not user_to_delete:
+    if await user_service.get_user_by_id(user_id) is None:
         raise NotFound(f"User with id {user_id} not found")
 
     await user_service.delete_user(user_id)
-    return json({}, status=204)  # 204 No Content - успешное удаление
+    return empty(status=204)
